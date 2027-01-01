@@ -75,7 +75,9 @@ print one JSON object on stdout; non-zero and `{"error": "..."}` on failure.
 | `desktop-start|desktop-stop|desktop-restart <slug>` | start/stop/restart both units (desktop then programd) |
 | `program-status <slug>` | `{"desktop":"active|inactive|failed|activating","programd":"...","display":N}` |
 | `program-env <slug>` | replace `<slug>.env` with stdin (validated `^[A-Z_][A-Z0-9_]*=.*$` lines), restart programd |
-| `program-sudo <slug> on|off` | add/remove `/etc/sudoers.d/cybertron-program-<slug>` (NOPASSWD ALL) |
+| `program-sudo <slug> on|off` | add/remove `/etc/sudoers.d/cybertron-program-<slug>` (NOPASSWD ALL). `on` is refused unless `<slug>` is listed in root-owned `/etc/cybertron/sudo-allow`; `off` always works |
+| `sudo-allow <slug>` | admin only (refused when `SUDO_USER=cybertron`): add `<slug>` to `/etc/cybertron/sudo-allow` |
+| `sudo-deny <slug>` | admin only (refused when `SUDO_USER=cybertron`): remove `<slug>` from the allow-list and turn sudo off |
 | `program-internet <slug> on|off` | record in conf (`INTERNET=on|off`), firewall-sync |
 | `program-localnet <slug>` | replace the program's local network allow-list with stdin (one entry per line, at most 16; see Deviations "Local network"), record in conf (`LOCALNET=a,b`), firewall-sync; exit 2 on an invalid entry, nothing changed |
 | `firewall-sync` | rebuild nft table `inet cybertron` from all `.conf` files: (a) each `CDP_PORT` on loopback reachable only by that program's uid; (b) programs with `INTERNET=off` may only reach loopback; (c) program uids may not connect to other programs' anything on loopback except port 7717 is NOT needed by programs either — block it for `cybertron-programs`; (d) the UI port restriction of §4.1 (chain `input`), from `cybertron.env`. |
@@ -95,7 +97,13 @@ programd unit (`cybertron-programd@.service`, `User=program-%i`, `After=`/`Binds
 
 Browser binary: amd64 → `google-chrome-stable` (official Google apt repo); arm64 → `chromium`
 from `ppa:xtradeb/apps` (real deb, not snap). provision writes the chosen path to
-`/etc/cybertron/browser` (single line); programd reads it.
+`/etc/cybertron/browser` (single line); programd reads it. Chrome's apt key is fetched from
+`https://dl.google.com/linux/linux_signing_key.pub`, checked against the fingerprints published
+at `https://www.google.com/linuxrepositories/` (fail closed on mismatch), stored dearmored at
+`/etc/apt/keyrings/google-chrome.gpg`, and scoped to the Chrome source with `signed-by=`.
+An older globally trusted copy under `/etc/apt/trusted.gpg.d/` is migrated away. A fallback
+package download uses a private `mktemp -d` and `apt-get download` (apt verifies the package
+against the signed index).
 
 ## 3. programd — `python3 -m cybertron_programd --slug <slug>`
 
@@ -1023,6 +1031,8 @@ they can add commits and tags, so the owner tags the commit that was reviewed, n
   (3) **UI** (`web/js/model-choice.js`, `forms.modelField`, `provider-presets.localGuide`): names are compared as Ollama does (`x` = `x:latest`). A name missing from a non-empty list is warned about and confirmed once, never refused; an empty list means unknown. Program settings sends provider and override only when they were edited there, so an open tab cannot undo a change made elsewhere. The Local preset picks its text by `platform` of `GET /api/host` (`wsl`, `lima`, other); with the password login it says the command prints the values for the form.
 - **New program wizard**: an "Internet access" switch (default on) sends `allow_internet` with `POST /api/programs`; the program is created with `gridctl program-create <slug> <display> off`, so its desktop never starts with internet access.
 - **provision.sh, Chromium**: Chromium comes from the third-party `ppa:xtradeb/apps`, pinned so that only `chromium` is taken from it; `--browser none` skips it. On a re-provision where Chromium is already installed from it, `apt-get update` runs for that source only (120 s timeout) and then `apt-get install --only-upgrade chromium` (600 s); failures are warnings.
+- **Program sudo opt-in (security review).** `gridctl program-sudo <slug> on` no longer grants `NOPASSWD: ALL` on the control server's say-so. An administrator must first run `sudo /opt/cybertron/vm/gridctl sudo-allow <slug>` at the VM console (refused when `SUDO_USER=cybertron`), which adds the slug to root-owned `/etc/cybertron/sudo-allow`. The UI can still turn sudo off. `sudo-deny <slug>` removes the opt-in and the sudoers drop-in. Re-provision creates the allow-list if missing and copies in programs that already had a sudoers file.
+- **Chrome apt key (security review).** `provision.sh` verifies Google's Linux signing key against the fingerprints published at https://www.google.com/linuxrepositories/ before trusting it, stores the dearmored key at `/etc/apt/keyrings/google-chrome.gpg`, scopes it with `signed-by=`, migrates an older `/etc/apt/trusted.gpg.d/google-chrome.gpg`, and downloads any fallback `.deb` into a private `mktemp -d` via `apt-get download` rather than a fixed `/tmp` path.
 - **Desktop paste** — additions to §3, §4.3, §5; the UI no longer uses `rfb.clipboardPasteFrom`. Code: `common/cybertron_common/clipboard.py` (text rules), `programd/cybertron_programd/clipboard.py`, `web/js/desktop-paste.js`.
   (1) **`POST /api/programs/{id}/clipboard`**: text moved here from the VNC clipboard so that both kinds take one path, whose control check is the server's: `Runtime.status(id)["control"]` must be `"user"`, checked before the body is read and again before it is used. An image is read from the stream under its own 10 MiB cap (`client_max_size`, 4 MB, bounds `request.read()` only) and checked with `attachments.check_image`. Text is not trimmed. Audit `clipboard.paste {"slug","type","size"}`; the content is never logged or audited.
   (2) **Known gap, not changed here**: only this route checks control. The VNC proxy relays keyboard, mouse and `ClientCutText` from every connected viewer whoever has control; view-only is a setting of the browser. So the desktop as a whole is not protected by the control state against a client of its own making.

@@ -402,7 +402,7 @@ class TestProvision(unittest.TestCase):
         self.assertNotIn("read -p", self.text)
 
     def test_browser_sources(self):
-        self.assertIn("deb [arch=amd64] https://dl.google.com/linux/chrome/deb/ stable main", self.text)
+        self.assertIn("deb [arch=amd64 signed-by=${CHROME_KEYRING}] https://dl.google.com/linux/chrome/deb/ stable main", self.text)
         self.assertIn("ppa:xtradeb/apps", self.text)
         self.assertIn("Pin: release o=LP-PPA-xtradeb-apps", self.text)
         self.assertIn('> "$ETC_DIR/browser"', self.text)

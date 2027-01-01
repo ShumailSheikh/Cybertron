@@ -595,6 +595,11 @@ What it does **not** protect against - read this before giving a program real cr
   dedicated low-privilege accounts for anything that matters.
 - **`allow sudo` is root on the VM.** A program with sudo can read the server's database (API keys),
   rewrite the firewall and reach other programs. Treat it as "this program owns the VM".
+  Granting sudo is a two-step decision: an administrator at the VM console opts the program in
+  (`sudo /opt/cybertron/vm/gridctl sudo-allow <slug>`, which writes `/etc/cybertron/sudo-allow`),
+  then the UI (or `gridctl program-sudo <slug> on`) can turn it on. The control server cannot
+  write that allow-list, so whoever can drive the UI cannot grant a program root by themselves.
+  Turning sudo off still works from the UI. `sudo-deny <slug>` removes the opt-in and turns sudo off.
 - **The VM is the trust boundary, not the program account.** Programs share a kernel; a local privilege
   escalation in Ubuntu breaks the separation between programs. Do not put anything in the VM that no
   program may ever see.
@@ -691,6 +696,7 @@ What it does **not** protect against - read this before giving a program real cr
 | Who can reach the UI | `sudo /opt/cybertron/vm/gridctl access` (and `grep -E 'AUTH|BIND|ALLOW_FROM' /etc/cybertron/cybertron.env`) |
 | Let another address in / change the list | `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --allow-from <ip[,ip/cidr...]>` - or edit `CYBERTRON_ALLOW_FROM` in `/etc/cybertron/cybertron.env`, then `sudo /opt/cybertron/vm/gridctl firewall-sync && sudo systemctl restart cybertron` |
 | Turn the password login on / off | `sudo bash /opt/cybertron/vm/provision.sh --skip-packages --auth password` / `--auth none` |
+| Opt a program in for sudo / revoke it | `sudo /opt/cybertron/vm/gridctl sudo-allow <slug>` / `sudo-deny <slug>` - the UI can turn sudo on only after the opt-in; turning it off still works from the UI |
 | Lost admin password (password mode only) | stop the server, `sudo sqlite3 /var/lib/cybertron/grid.db "DELETE FROM settings WHERE key='admin_pw'"`, start it, set up again with the setup token |
 
 On Windows: `Start-Cybertron.ps1 -Stop` shuts the WSL distribution down. `Install-Cybertron.ps1

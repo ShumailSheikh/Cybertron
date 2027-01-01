@@ -741,7 +741,7 @@ export function mountResources(container, programId, ctx = null) {
     h('label', { class: 'toggle-row' },
       h('span', { class: 'switch switch-warn' }, sudo, h('span', { class: 'switch-track' })),
       h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Sudo (root on the grid VM)' }),
-        h('span', { class: 'hint', id: 'sudo-hint', text: 'On: the program can install packages and change the whole VM, including other programs. Leave off unless needed.' }))));
+        h('span', { class: 'hint', id: 'sudo-hint', text: 'On: the program can install packages and change the whole VM, including other programs. Leave off unless needed. An administrator must first opt this program in on the VM (`sudo /opt/cybertron/vm/gridctl sudo-allow <slug>`). Turning sudo off works from here.' }))));
 
   const editor = mountResourceEditor(container, {
     programId: id,
@@ -833,7 +833,7 @@ export function mountResources(container, programId, ctx = null) {
       const yes = await confirmDialog({
         title: 'Grant sudo',
         message: `Give ${program?.name || 'this program'} root on the grid VM?`,
-        detail: 'With sudo a program can read and change everything in the VM, including other programs\' files and the firewall. Only grant it for tasks that need to install or administer software.',
+        detail: 'With sudo a program can read and change everything in the VM, including other programs\' files and the firewall. Only grant it for tasks that need to install or administer software. If an administrator has not opted this program in, the grid will refuse and say how to do that on the VM.',
         confirmLabel: 'Grant sudo',
         danger: true,
       });

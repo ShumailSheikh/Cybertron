@@ -643,34 +643,152 @@ ensure_universe() {
     apt_update
 }
 
-install_chrome_amd64() {
-    # Same file names and content Chrome's own package maintains, so its
-    # postinst does not create a second, conflicting source entry.
-    log "installing Google Chrome from the official apt repository"
-    local key_tmp
-    key_tmp="$(mktemp)"
-    if curl -fsSL --retry 3 https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor > "$key_tmp" \
-        && [ -s "$key_tmp" ]; then
-        install -m 0644 "$key_tmp" /etc/apt/trusted.gpg.d/google-chrome.gpg
-        rm -f "$key_tmp"
-        printf '%s\n' \
-            '### THIS FILE IS AUTOMATICALLY CONFIGURED ###' \
-            '# You may comment out this entry, but any other modifications may be lost.' \
-            'deb [arch=amd64] https://dl.google.com/linux/chrome/deb/ stable main' \
-            > /etc/apt/sources.list.d/google-chrome.list
-        if apt_update && apt_install google-chrome-stable; then return 0; fi
-        warn "repository install failed; trying the direct .deb download"
-    else
-        rm -f "$key_tmp"
-        warn "could not fetch Google's signing key; trying the direct .deb download"
-    fi
-    local deb=/tmp/google-chrome-stable_current_amd64.deb
-    # (explicit returns: `set -e` is inactive inside a function called from `||`)
-    curl -fL --retry 3 -o "$deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb || return 1
-    apt_install "$deb" || { rm -f "$deb"; return 1; }
-    rm -f "$deb"
-    [ -x /usr/bin/google-chrome-stable ]
+# >>> chrome_apt
+# Google Linux package signing keys, from https://www.google.com/linuxrepositories/
+# Active primary: EB4C 1BFD 4F04 2F6D DDCC EC91 7721 F63B D38B 4796
+# Obsolete:       4CCA 1EAF 950C EE4A B839 76DC A040 830F 7FAC 5991
+GOOGLE_LINUX_KEY_ACTIVE=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+GOOGLE_LINUX_KEY_OBSOLETE=4CCA1EAF950CEE4AB83976DCA040830F7FAC5991
+CHROME_KEYRING=/etc/apt/keyrings/google-chrome.gpg
+CHROME_SOURCE_LIST=/etc/apt/sources.list.d/google-chrome.list
+CHROME_SOURCE_DEB822=/etc/apt/sources.list.d/google-chrome.sources
+CHROME_OLD_TRUSTED=/etc/apt/trusted.gpg.d/google-chrome.gpg
+
+google_chrome_primary_fingerprints() {
+    # Primary-key fingerprints only (the fpr immediately after each pub:).
+    gpg --batch --show-keys --with-colons --with-fingerprint "$1" 2>/dev/null \
+        | awk -F: '/^pub:/ { want=1; next } /^fpr:/ && want { print $10; want=0 }'
 }
+
+google_chrome_key_ok() {
+    # Fail closed unless every primary key in the file is a published Google fingerprint.
+    local keyfile="$1" fpr found=0
+    [ -s "$keyfile" ] || return 1
+    while IFS= read -r fpr; do
+        [ -n "$fpr" ] || continue
+        found=1
+        case "$fpr" in
+            "$GOOGLE_LINUX_KEY_ACTIVE"|"$GOOGLE_LINUX_KEY_OBSOLETE") ;;
+            *) return 1 ;;
+        esac
+    done <<EOF
+$(google_chrome_primary_fingerprints "$keyfile")
+EOF
+    [ "$found" -eq 1 ]
+}
+
+chrome_source_line() {
+    printf '%s\n' "deb [arch=amd64 signed-by=${CHROME_KEYRING}] https://dl.google.com/linux/chrome/deb/ stable main"
+}
+
+write_chrome_apt_source() {
+    printf '%s\n' \
+        '### THIS FILE IS AUTOMATICALLY CONFIGURED ###' \
+        '# You may comment out this entry, but any other modifications may be lost.' \
+        "$(chrome_source_line)" \
+        > "$CHROME_SOURCE_LIST"
+}
+
+install_chrome_keyring() {
+    # $1 = key file (armored or dearmored). Verifies the fingerprint, then stores
+    # a dearmored keyring that only the Chrome source trusts.
+    local keyfile="$1" work dearmored
+    google_chrome_key_ok "$keyfile" || return 1
+    work="$(mktemp -d)"
+    chmod 0700 "$work"
+    dearmored="$work/google-chrome.gpg"
+    if ! gpg --batch --yes --dearmor --output "$dearmored" "$keyfile" 2>/dev/null; then
+        # Already dearmored (an older trusted.gpg.d drop).
+        cp "$keyfile" "$dearmored" || { rm -rf "$work"; return 1; }
+    fi
+    if [ ! -s "$dearmored" ] || ! google_chrome_key_ok "$dearmored"; then
+        rm -rf "$work"
+        return 1
+    fi
+    install -d -m 0755 "$(dirname "$CHROME_KEYRING")"
+    install -m 0644 "$dearmored" "$CHROME_KEYRING"
+    rm -rf "$work"
+    rm -f "$CHROME_OLD_TRUSTED"
+}
+
+migrate_chrome_apt_trust() {
+    # Re-provision: move a globally trusted Chrome key into a scoped keyring.
+    # Safe to call when Chrome is already installed. Fail closed on a bad key.
+    local key=""
+    if [ -f "$CHROME_KEYRING" ] && google_chrome_key_ok "$CHROME_KEYRING"; then
+        key="$CHROME_KEYRING"
+    elif [ -f "$CHROME_OLD_TRUSTED" ]; then
+        if google_chrome_key_ok "$CHROME_OLD_TRUSTED"; then
+            key="$CHROME_OLD_TRUSTED"
+        else
+            warn "removing untrusted Chrome apt key at $CHROME_OLD_TRUSTED (fingerprint mismatch)"
+            rm -f "$CHROME_OLD_TRUSTED"
+        fi
+    fi
+    if [ -n "$key" ]; then
+        install_chrome_keyring "$key" || return 1
+        if [ -f "$CHROME_SOURCE_DEB822" ]; then
+            rm -f "$CHROME_SOURCE_LIST"
+        elif [ -f "$CHROME_SOURCE_LIST" ]; then
+            write_chrome_apt_source
+        fi
+        rm -f "$CHROME_OLD_TRUSTED"
+    fi
+    return 0
+}
+
+install_chrome_amd64() {
+    # Verify Google's published fingerprint before trusting the key, store it
+    # under /etc/apt/keyrings, and scope it to the Chrome source with signed-by.
+    # Downloads stay in a private mktemp directory. The fallback package is
+    # fetched with apt-get download so apt checks it against the signed index.
+    log "installing Google Chrome from the official apt repository"
+    local work key_asc deb
+    work="$(mktemp -d)"
+    chmod 0700 "$work"
+    key_asc="$work/linux_signing_key.pub"
+    # (explicit returns: `set -e` is inactive inside a function called from `||`)
+    if ! curl -fsSL --retry 3 -o "$key_asc" https://dl.google.com/linux/linux_signing_key.pub; then
+        rm -rf "$work"
+        warn "could not fetch Google's signing key"
+        return 1
+    fi
+    if ! google_chrome_key_ok "$key_asc"; then
+        rm -rf "$work"
+        warn "Google signing key fingerprint did not match the published values at https://www.google.com/linuxrepositories/; refusing to trust it"
+        return 1
+    fi
+    if ! install_chrome_keyring "$key_asc"; then
+        rm -rf "$work"
+        warn "could not install Google's signing key"
+        return 1
+    fi
+    write_chrome_apt_source
+    if apt_update && apt_install google-chrome-stable; then
+        rm -rf "$work"
+        migrate_chrome_apt_trust || true
+        [ -x /usr/bin/google-chrome-stable ]
+        return
+    fi
+    warn "repository install failed; trying a verified package download"
+    if ! (cd "$work" && apt-get download google-chrome-stable); then
+        rm -rf "$work"
+        warn "could not download a verified Google Chrome package"
+        return 1
+    fi
+    deb=""
+    for deb in "$work"/google-chrome-stable_*.deb; do
+        [ -f "$deb" ] || continue
+        if apt_install "$deb" && [ -x /usr/bin/google-chrome-stable ]; then
+            rm -rf "$work"
+            migrate_chrome_apt_trust || true
+            return 0
+        fi
+    done
+    rm -rf "$work"
+    return 1
+}
+# <<< chrome_apt
 
 CHROMIUM_PPA_NOTE="Chromium comes from the third-party ppa:xtradeb/apps (only chromium is taken from it; --browser none skips it)"
 
@@ -776,7 +894,8 @@ if [ "$OPT_SKIP_PACKAGES" -eq 0 ]; then
     case "$kind" in
         chrome)
             detect_browser /usr/bin/google-chrome-stable || install_chrome_amd64 \
-                || warn "Google Chrome installation failed" ;;
+                || warn "Google Chrome installation failed"
+            migrate_chrome_apt_trust || warn "could not migrate the Chrome apt key to a scoped keyring" ;;
         chromium)
             if detect_browser /usr/bin/chromium; then
                 upgrade_chromium_ppa
@@ -812,6 +931,25 @@ if ! id -u cybertron >/dev/null 2>&1; then
 fi
 
 install -d -m 0755 -o root -g root "$ETC_DIR" "$ETC_DIR/programs"
+# Admin opt-in for program sudo. Created empty; the control server cannot write it.
+if [ ! -e "$ETC_DIR/sudo-allow" ]; then
+    : > "$ETC_DIR/sudo-allow"
+fi
+if [ -f "$ETC_DIR/sudo-allow" ] && [ ! -L "$ETC_DIR/sudo-allow" ]; then
+    chown root:root "$ETC_DIR/sudo-allow"
+    chmod 0644 "$ETC_DIR/sudo-allow"
+    # Keep sudo for programs that already had it before this opt-in existed.
+    for sudoers in /etc/sudoers.d/cybertron-program-*; do
+        [ -f "$sudoers" ] || continue
+        slug="${sudoers##*/cybertron-program-}"
+        case "$slug" in
+            *.*) continue ;;
+        esac
+        grep -qxF "$slug" "$ETC_DIR/sudo-allow" || printf '%s\n' "$slug" >> "$ETC_DIR/sudo-allow"
+    done
+else
+    warn "$ETC_DIR/sudo-allow is missing or not a regular file; program sudo cannot be granted until an administrator recreates it"
+fi
 install -d -m 0750 -o cybertron -g cybertron "$DATA_DIR" "$DATA_DIR/brain" "$DATA_DIR/brain/shared" "$DATA_DIR/programs"
 
 # --- who may reach the UI ------------------------------------------------------

@@ -78,6 +78,14 @@ class GridctlCase(unittest.TestCase):
         text = (self.root / "etc/cybertron/programs" / (slug + ".conf")).read_text()
         return dict(line.split("=", 1) for line in text.splitlines())
 
+    def allow_sudo(self, slug):
+        path = self.root / "etc/cybertron/sudo-allow"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing = path.read_text() if path.exists() else ""
+        if slug not in existing.split():
+            path.write_text(existing + slug + "\n")
+        os.chmod(path, 0o644)
+
 
 class TestValidation(GridctlCase):
     def test_bad_slugs_are_rejected_everywhere(self):
@@ -186,6 +194,7 @@ class TestProgramLifecycle(GridctlCase):
 
     def test_delete_removes_everything_and_is_idempotent(self):
         self.ok("program-create", "scout", "10")
+        self.allow_sudo("scout")
         self.ok("program-sudo", "scout", "on")
         data = self.ok("program-delete", "scout")
         joined = "\n".join(data["commands"])
@@ -350,6 +359,7 @@ class TestEnvSudoInternet(GridctlCase):
 
     def test_sudo_on_off(self):
         path = self.root / "etc/sudoers.d/cybertron-program-scout"
+        self.allow_sudo("scout")
         data = self.ok("program-sudo", "scout", "on")
         self.assertEqual(data["sudo"], "on")
         text = path.read_text()
@@ -364,6 +374,42 @@ class TestEnvSudoInternet(GridctlCase):
         self.ok("program-sudo", "scout", "off")
         leftovers = [p.name for p in (self.root / "etc/sudoers.d").iterdir()]
         self.assertEqual(leftovers, [])
+
+    def test_sudo_on_is_refused_until_an_admin_opts_in(self):
+        path = self.root / "etc/sudoers.d/cybertron-program-scout"
+        error = self.fails("program-sudo", "scout", "on")
+        self.assertIn("administrator opts it in", error)
+        self.assertIn("sudo-allow scout", error)
+        self.assertIn("control server cannot", error)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.ok("program-sudo", "scout", "off")["sudo"], "off")
+
+        refused = self.fails("sudo-allow", "scout", env_extra={"SUDO_USER": "cybertron"})
+        self.assertIn("administrator", refused)
+        self.assertIn("control server", refused)
+        self.assertFalse((self.root / "etc/cybertron/sudo-allow").exists())
+
+        allowed = self.ok("sudo-allow", "scout")
+        self.assertEqual(allowed["sudo_allow"], "on")
+        text = (self.root / "etc/cybertron/sudo-allow").read_text()
+        self.assertIn("scout\n", text)
+        self.assertEqual(stat.S_IMODE((self.root / "etc/cybertron/sudo-allow").stat().st_mode), 0o644)
+        self.assertEqual(self.ok("program-sudo", "scout", "on")["sudo"], "on")
+        self.assertTrue(path.exists())
+
+        denied = self.ok("sudo-deny", "scout")
+        self.assertEqual((denied["sudo_allow"], denied["sudo"]), ("off", "off"))
+        self.assertFalse(path.exists())
+        self.assertNotIn("scout", (self.root / "etc/cybertron/sudo-allow").read_text().split())
+        self.assertIn("sudo-allow scout", self.fails("program-sudo", "scout", "on"))
+
+    def test_sudo_allow_list_must_not_be_writable_by_others(self):
+        path = self.root / "etc/cybertron/sudo-allow"
+        path.write_text("scout\n")
+        os.chmod(path, 0o666)
+        error = self.fails("program-sudo", "scout", "on")
+        self.assertIn("must not be writable", error)
+        self.assertFalse((self.root / "etc/sudoers.d/cybertron-program-scout").exists())
 
     def test_internet_recorded_and_firewall_synced(self):
         data = self.ok("program-internet", "scout", "off")

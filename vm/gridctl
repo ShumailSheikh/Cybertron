@@ -87,6 +87,16 @@ MASKED_UIDS_FILE = "/etc/cybertron/masked-user-managers"
 # desktop refuses to start while Windows interop or Windows drives are live.
 WSL_OVERRIDE_FILE = "/etc/cybertron/allow-wsl-host-access"
 
+# Admin opt-in for program sudo. Root-owned; the control server cannot write it.
+# `program-sudo <slug> on` is refused unless the slug is listed here.
+SUDO_ALLOW_FILE = "/etc/cybertron/sudo-allow"
+SUDO_ALLOW_HEADER = (
+    "# Cybertron: programs an administrator has opted in for sudo.\n"
+    "# One slug per line. The control server cannot write this file.\n"
+    "# Opt in:  sudo /opt/cybertron/vm/gridctl sudo-allow <slug>\n"
+    "# Opt out: sudo /opt/cybertron/vm/gridctl sudo-deny <slug>\n"
+)
+
 # Variables a resource env file may not define: they would break the session
 # wrapper or shadow the per-program config that systemd loads from <slug>.conf.
 RESERVED_ENV = frozenset(
@@ -100,7 +110,8 @@ ROOT = os.environ.get("GRIDCTL_ROOT", "").rstrip("/") if DRY else ""
 
 MUTATING = frozenset(
     "program-create program-delete desktop-start desktop-stop desktop-restart program-env "
-    "program-sudo program-internet program-localnet firewall-sync firewall-check".split()
+    "program-sudo program-internet program-localnet firewall-sync firewall-check "
+    "sudo-allow sudo-deny".split()
 )
 
 USAGE = """usage: gridctl <command> [args]
@@ -109,7 +120,9 @@ USAGE = """usage: gridctl <command> [args]
   desktop-start|desktop-stop|desktop-restart <slug>
   program-status <slug>
   program-env <slug>            (new env file on stdin)
-  program-sudo <slug> on|off
+  program-sudo <slug> on|off   (on requires an administrator opt-in: sudo-allow)
+  sudo-allow <slug>         (admin only: permit later program-sudo on)
+  sudo-deny <slug>          (admin only: revoke the opt-in and turn sudo off)
   program-internet <slug> on|off
   program-localnet <slug>       (local network allow-list on stdin: entries separated by
                              new lines or commas; empty = none)
@@ -227,6 +240,10 @@ def env_path(slug: str) -> str:
 
 def sudoers_path(slug: str) -> str:
     return P("/etc/sudoers.d/cybertron-program-%s" % slug)
+
+
+def sudo_allow_path() -> str:
+    return P(SUDO_ALLOW_FILE)
 
 
 def run_dir(slug: str) -> str:
@@ -1821,6 +1838,7 @@ def cmd_program_delete(slug: str) -> dict:
             pass
 
     remove_file(sudoers_path(slug))
+    drop_sudo_allow(slug)
     remove_file(env_path(slug))
     remove_file(conf_path(slug))
     remove_file(run_dir(slug))
@@ -1916,15 +1934,116 @@ def cmd_program_env(slug: str) -> dict:
     return {"ok": True, "slug": slug, "vars": content.count("\n")}
 
 
+def invoked_through_control_server() -> bool:
+    """True when this process was started by the cybertron sudoers rule.
+
+    sudo sets SUDO_USER after env_reset, so the control server cannot forge it.
+    A root shell (SUDO_USER unset) and an administrator's own sudo are allowed.
+    """
+    return os.environ.get("SUDO_USER") == "cybertron"
+
+
+def require_console_admin(action: str) -> None:
+    if invoked_through_control_server():
+        raise GridError(
+            "%s must be run by an administrator at the VM console, not through the "
+            "control server. On the grid VM: sudo /opt/cybertron/vm/gridctl %s <slug>"
+            % (action, action)
+        )
+
+
+def sudo_grant_refused(slug: str) -> str:
+    return (
+        "sudo for '%s' can only be granted after an administrator opts it in. "
+        "The control server cannot do this. On the grid VM, as root: "
+        "sudo /opt/cybertron/vm/gridctl sudo-allow %s"
+        " then turn sudo on from the UI, or run: "
+        "sudo /opt/cybertron/vm/gridctl program-sudo %s on"
+        % (slug, slug, slug)
+    )
+
+
+def read_sudo_allowlist() -> set:
+    """Slugs an administrator has opted in. Missing file = nobody. Fail closed
+    when the file is not a trustworthy root-owned regular file."""
+    path = sudo_allow_path()
+    if not os.path.lexists(path):
+        return set()
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise GridError("cannot read sudo allow-list %s: %s" % (SUDO_ALLOW_FILE, exc))
+    if not stat.S_ISREG(st.st_mode):
+        raise GridError("sudo allow-list %s is not a regular file" % SUDO_ALLOW_FILE)
+    if st.st_mode & 0o022:
+        raise GridError("sudo allow-list %s must not be writable by group or others" % SUDO_ALLOW_FILE)
+    if not DRY and st.st_uid != 0:
+        raise GridError("sudo allow-list %s must be owned by root" % SUDO_ALLOW_FILE)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as exc:
+        raise GridError("cannot read sudo allow-list %s: %s" % (SUDO_ALLOW_FILE, exc))
+    allowed = set()
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not SLUG_RE.fullmatch(line):
+            raise GridError("sudo allow-list %s line %d is not a program slug" % (SUDO_ALLOW_FILE, number))
+        allowed.add(line)
+    return allowed
+
+
+def write_sudo_allowlist(slugs: set) -> None:
+    body = SUDO_ALLOW_HEADER + "".join(slug + "\n" for slug in sorted(slugs))
+    write_file(sudo_allow_path(), body, 0o644)
+
+
+def drop_sudo_allow(slug: str) -> None:
+    path = sudo_allow_path()
+    if not os.path.lexists(path):
+        return
+    try:
+        allowed = read_sudo_allowlist()
+    except GridError:
+        return
+    if slug not in allowed:
+        return
+    allowed.discard(slug)
+    write_sudo_allowlist(allowed)
+
+
+def cmd_sudo_allow(slug: str) -> dict:
+    require_console_admin("sudo-allow")
+    require_conf(slug)
+    allowed = read_sudo_allowlist()
+    allowed.add(slug)
+    write_sudo_allowlist(allowed)
+    return {"ok": True, "slug": slug, "sudo_allow": "on"}
+
+
+def cmd_sudo_deny(slug: str) -> dict:
+    require_console_admin("sudo-deny")
+    require_conf(slug)
+    allowed = read_sudo_allowlist()
+    allowed.discard(slug)
+    write_sudo_allowlist(allowed)
+    remove_file(sudoers_path(slug))
+    return {"ok": True, "slug": slug, "sudo_allow": "off", "sudo": "off"}
+
+
 def cmd_program_sudo(slug: str, state: str) -> dict:
     require_conf(slug)
     path = sudoers_path(slug)
     if state == "off":
         remove_file(path)
         return {"ok": True, "slug": slug, "sudo": "off"}
+    if slug not in read_sudo_allowlist():
+        raise GridError(sudo_grant_refused(slug))
     if not DRY and not user_entry(program_user(slug)):
         raise GridError("user %s does not exist" % program_user(slug))
-    content = "# Cybertron: passwordless sudo for this program (toggled from the UI)\n%s ALL=(ALL:ALL) NOPASSWD: ALL\n" % program_user(slug)
+    content = "# Cybertron: passwordless sudo for this program (admin opt-in, then toggled from the UI)\n%s ALL=(ALL:ALL) NOPASSWD: ALL\n" % program_user(slug)
     if DRY:
         note("visudo -cf <candidate>")
     else:
@@ -2099,6 +2218,12 @@ def dispatch(command: str, args: list) -> dict:
     if command == "program-sudo":
         need(args, 2)
         return cmd_program_sudo(check_slug(args[0]), check_onoff(args[1]))
+    if command == "sudo-allow":
+        need(args, 1)
+        return cmd_sudo_allow(check_slug(args[0]))
+    if command == "sudo-deny":
+        need(args, 1)
+        return cmd_sudo_deny(check_slug(args[0]))
     if command == "program-internet":
         need(args, 2)
         return cmd_program_internet(check_slug(args[0]), check_onoff(args[1]))
